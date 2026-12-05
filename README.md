@@ -53,10 +53,20 @@ Historical BO3 map suffixes are preserved when usable. A stale embedded match
 ID is replaced with the authoritative Core ID only when it does not identify a
 different Core match in that season. A fully unnamed, complete BO3 archive can
 fall back to Core's distinct played-map order; partial or mixed-naming archives
-cannot use that fallback. The original archive path, identity source, and any
+cannot use that fallback, though their demos that Core's map names identify
+still import. The original archive path, identity source, and any
 displaced ID are retained in the ledger. An archive containing fewer demos than
 Core's played-map count is recorded as `partial_archive`, but each independently
 attributable demo is still validated and recovered.
+
+Before a BO3 import, `backfill` and `--directory` list the match's Stats rows via
+`STATS_API_URL/graphql`. If any `{id}_n` row names no real Core map, holds a
+different map than Core's map `n + 1` (a legacy positional id, even at the key
+being written), or has a zero-padded suffix (`_01`), the match stops as
+`legacy_rekey_required` until that row is rekeyed. `--directory` also stops if
+a row already sits at the key it writes and Core's map has no `map_name` to
+confirm it. A demo that resolves to a map Core has no row for (a filename digit
+or `stats_demos` index past Core's maps) fails as `ambiguous_map`.
 
 Review/apply binds `parserOutputChecksum` to the canonical repair inputs rather
 than the worker's raw JSON serialization. The endpoint also records
@@ -285,27 +295,33 @@ scripts/run-backfill-nice.sh \
 ## Combine reparse
 
 `--combines` reparses a season's Combine and FA Colo matches
-(`matches_combinematches`) instead of league matches. These matches have no round-repair concept (there's no
+(`match_type` `COMBINE`/`FA_COLO`) instead of regulation matches. These matches have no round-repair concept (there's no
 per-round `PlayerMatchStats` correction target) and are always a single map,
 so `--combines` behaves like `--full-reparse` — same download/discover/ledger
 machinery, same `/api/add-match` ingest call with `createOnly: false` once
-`--confirm-season` is supplied — just sourced from the combine table. It sends
-`matchType: "Combine"` or `matchType: "FAColo"` from the persisted
-`queue_mode` and prefixes the Stats match id `combines-{id}`, which
-is what CSC-Stats' add-match handler and `stats-importer`'s own single-file
-import mode already use to keep combine imports out of the league-match id
-space.
+`--confirm-season` is supplied. It sends `matchType: "Combine"` or
+`matchType: "FAColo"` from `match_type` and the bare Core `id` as the
+Stats match id, as single-file imports do. `--match-id` takes the Core id.
+Demos archived before the merge carry the legacy id as `mid{N}`; that counts as
+the match's own id, not a displaced one.
 
-For legacy single-file imports, `--combine` and `--league` explicitly select
-the Core table when the same numeric id exists in both. Without an override,
-an exact persisted `demo_url` basename wins; otherwise combine/FA Colo filename
-markers break ties, with league remaining the safe default.
+Single-file imports look the filename's `mid{N}` up in `matches_matches` by
+`id` or `legacy_combine_id` and send the row's `id` as the Stats key (`{id}`;
+BO3 maps `{id}_{n-1}`), so a legacy `mid{L}` Combine file posts its Core id. A pre-merge Combine filename can
+carry a legacy id that equals a regulation id; `--combine` and `--league` pick
+the row explicitly. Without an override, an exact persisted `demo_url` basename
+wins; otherwise combine/FA Colo filename markers break ties, with league
+remaining the safe default. A legacy-id-only hit needs one of those markers or
+`--combine`.
 
-Season scoping uses `matches_combinematches.season_id`. The `sNN/` segment in
-`demo_url` is consulted only for legacy rows whose season foreign key is null. A
-combine with no tier assigned (`tier_id` is nullable, unlike a league match's
-derivable-from-teams tier) is excluded from the season inventory rather than
-downloaded and failed at apply time.
+Season scoping uses `season_id`. Combine and FA Colo are tierless (#705): the
+importer sends no `tier` for them, even if the Core row still has one.
+Regulation and playoff matches keep the home team's tier.
+
+**Deploy order (Core-planning #703).** Stats keys are bare Core ids. Deploy this
+build only **after** the Stats key rewrite (`combines-*` to bare ids) in the D64
+window. Before the rewrite it posts bare ids that duplicate every Combine; the old
+build must stay stopped until then.
 
 `--combines` is mutually exclusive with `--full-reparse` and the round-repair
 modes (`--apply`/`--direct-apply`) — it selects the match source, not an
@@ -317,10 +333,9 @@ combination outright instead. It shares `--full-reparse`'s ledger/mode
 semantics (no `--parser-version` requirement, dry-run until
 `--confirm-season` is supplied, resumable via the same JSONL ledger), but
 under distinct `combines-full-reparse`/`combines-full-reparse-dry-run` mode
-strings — `matches_combinematches.id` and `matches_matches.id` are
-independent sequences that can share a numeric id within the same season, and
-the distinct mode string keeps a combine run's ledger/workspace bookkeeping
-from colliding with a league-match run's.
+strings, so a combine run keeps its own ledger file. A ledger marks a match done
+by its Core id, not its Stats key, so a ledger from before the bare-id change
+still skips the Combines it completed. Start a fresh ledger to reparse them.
 
 Dry-run:
 
