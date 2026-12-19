@@ -2722,7 +2722,7 @@ pub async fn run(args: BackfillArgs) -> Result<()> {
         }
     }
     let mut ledger = Ledger::open(ledger_path)?;
-    let token = env::var("STATS_REPAIR_TOKEN").context("STATS_REPAIR_TOKEN is required")?;
+    let token = env::var("STATS_API_TOKEN").context("STATS_API_TOKEN is required")?;
     let stats_url = env::var("STATS_API_URL").context("STATS_API_URL is required")?;
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL (Core DB) is required")?;
     let pool = PgPool::connect(&database_url).await?;

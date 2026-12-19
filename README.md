@@ -12,7 +12,7 @@ or if building/running with cargo
 
 `cargo run --release -- --directory /path/to/demo/directory`
 
-`.env` needs `STATS_REPAIR_TOKEN` (the value CSC-Stats holds): Stats refuses imports without it.
+`.env` needs `STATS_API_TOKEN` (the value CSC-Stats holds): Stats refuses imports without it.
 
 Note: CSC-Stats will need to have read access to this directory
 
@@ -81,7 +81,7 @@ Prerequisites:
 
 - `7z`, `timeout`, `nice`, and `ionice` on the runner host.
 - A release build: `cargo build --release`.
-- CSC-Stats configured with `STATS_REPAIR_TOKEN`,
+- CSC-Stats configured with `STATS_API_TOKEN`,
   `STATS_REPAIR_STAGING_ROOT`, and an attested `STATS_REPAIR_PARSER_VERSION`.
 - A host `--workspace` mounted into CSC-Stats at `--api-path-root` (or the
   runner-side `STATS_REPAIR_API_PATH_ROOT` environment variable). The latter
