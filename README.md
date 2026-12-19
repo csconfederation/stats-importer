@@ -12,6 +12,8 @@ or if building/running with cargo
 
 `cargo run --release -- --directory /path/to/demo/directory`
 
+`.env` needs `STATS_REPAIR_TOKEN` (the value CSC-Stats holds): Stats refuses imports without it.
+
 Note: CSC-Stats will need to have read access to this directory
 
 use `--season` and `--tier` flags when importing demos that do not have data in CSC-Core.
