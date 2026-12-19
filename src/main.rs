@@ -215,7 +215,13 @@ async fn handle_file(filename: &str, path: &PathBuf, args: Args, pool: &PgPool) 
         fix_team_names: args.fix_team_names.unwrap_or(false),
     };
     let url = format!("{stats_url}/api/add-match");
-    let resp = client.post(url).json(&body).send().await?;
+    let token = env::var("STATS_API_TOKEN").expect("STATS_API_TOKEN expected");
+    let resp = client
+        .post(url)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await?;
     if resp.status() != 200 {
         return Err(anyhow!("{}", resp.status()));
     }
