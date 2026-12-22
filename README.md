@@ -320,11 +320,6 @@ Season scoping uses `season_id`. Combine and FA Colo are tierless (#705): the
 importer sends no `tier` for them, even if the Core row still has one.
 Regulation and playoff matches keep the home team's tier.
 
-**Deploy order (Core-planning #703).** Stats keys are bare Core ids. Deploy this
-build only **after** the Stats key rewrite (`combines-*` to bare ids) in the D64
-window. Before the rewrite it posts bare ids that duplicate every Combine; the old
-build must stay stopped until then.
-
 `--combines` is mutually exclusive with `--full-reparse` and the round-repair
 modes (`--apply`/`--direct-apply`) — it selects the match source, not an
 additional mode on top of them. It is also mutually exclusive with
