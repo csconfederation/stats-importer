@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     env,
     fs::{self, OpenOptions},
     io::{ErrorKind, Read, Write},
@@ -34,62 +34,28 @@ const LEGACY_DO_HOSTS: [&str; 2] = [
 
 #[derive(Args, Debug, Clone)]
 pub struct BackfillArgs {
-    /// Core season number to inventory or repair.
+    /// Core season number to reparse.
     #[arg(long)]
     season: i32,
 
-    /// Apply verified repairs. Without this flag the run is read-only.
-    #[arg(long, conflicts_with = "full_reparse")]
-    apply: bool,
-
-    /// Validate and immediately apply each recoverable demo without a reviewed ledger.
-    #[arg(
-        long,
-        conflicts_with_all = ["apply", "full_reparse", "reviewed_ledger", "reviewed_ledger_sha256"]
-    )]
-    direct_apply: bool,
-
-    /// Skip round-level repair and instead reparse every season demo through the
-    /// full add-match ingest path (createOnly=false), so eco/swing stats and any
-    /// ingest-side fixes land on historical matches. Without --confirm-season this
-    /// only downloads/discovers demos and reports what would be reparsed. There is
-    /// no reviewed-ledger flow for this mode: add-match reparses are safe to rerun
-    /// (existing rows are replaced transactionally), so it does not need the
-    /// round-repair path's dry-run/apply review gate.
-    #[arg(
-        long,
-        conflicts_with_all = ["apply", "direct_apply", "reviewed_ledger", "reviewed_ledger_sha256", "cached_source_ledger", "cached_source_ledger_sha256", "combines"]
-    )]
+    /// Reparse every season demo through the full add-match ingest path
+    /// (createOnly=false), so ingest-side fixes land on historical matches.
+    /// Without --confirm-season this only downloads/discovers demos and reports
+    /// what would be reparsed. Safe to rerun: existing rows are replaced
+    /// transactionally.
+    #[arg(long, required_unless_present = "combines")]
     full_reparse: bool,
 
     /// Reparse a season's Combine and FA Colo matches instead of regulation
-    /// matches. These matches have no round-repair concept
-    /// (no per-round stat correction target) and are always a single map, so
-    /// this always behaves like --full-reparse: it downloads/discovers demos
-    /// and, once --confirm-season is supplied, reparses them through the same
-    /// add-match ingest path used for league matches, keyed by Core's
-    /// the bare Core id (`{id}`). matchType
-    /// follows `match_type`. Season scoping uses `season_id`.
-    #[arg(
-        long,
-        conflicts_with_all = ["apply", "direct_apply", "full_reparse", "reviewed_ledger", "reviewed_ledger_sha256", "cached_source_ledger", "cached_source_ledger_sha256", "bo3_only"]
-    )]
+    /// matches, the same way as --full-reparse. They are always a single map,
+    /// keyed by the bare Core id (`{id}`). matchType follows `match_type`.
+    /// Season scoping uses `season_id`.
+    #[arg(long, conflicts_with_all = ["full_reparse", "bo3_only"])]
     combines: bool,
 
-    /// Required with --apply, --direct-apply, --full-reparse, or --combines to make writes explicit.
+    /// Write the reparsed matches; must equal --season. Omit for a dry run.
     #[arg(long)]
     confirm_season: Option<i32>,
-
-    /// Version/profile configured by CSC-Stats for the pinned parser. Required for
-    /// round-repair modes; unused (and not required) by --full-reparse or
-    /// --combines, neither of which has a parser-version attestation concept
-    /// on the add-match endpoint.
-    #[arg(
-        long,
-        env = "STATS_REPAIR_PARSER_VERSION",
-        required_unless_present_any = ["full_reparse", "combines"]
-    )]
-    parser_version: Option<String>,
 
     /// Host directory used for downloads/extraction; it must be shared with CSC-Stats.
     #[arg(long, default_value = "./round-repair-work")]
@@ -102,26 +68,6 @@ pub struct BackfillArgs {
     /// Append-only JSONL status ledger. Defaults under the workspace.
     #[arg(long)]
     ledger: Option<PathBuf>,
-
-    /// Complete dry-run JSONL ledger approved for this apply run.
-    #[arg(long, requires = "apply")]
-    reviewed_ledger: Option<PathBuf>,
-
-    /// SHA-256 of --reviewed-ledger, required for apply.
-    #[arg(long, requires = "apply")]
-    reviewed_ledger_sha256: Option<String>,
-
-    /// Prior dry-run ledger used only to checksum-verify retained source archives.
-    #[arg(
-        long,
-        requires = "cached_source_ledger_sha256",
-        conflicts_with = "apply"
-    )]
-    cached_source_ledger: Option<PathBuf>,
-
-    /// SHA-256 of --cached-source-ledger.
-    #[arg(long, requires = "cached_source_ledger", conflicts_with = "apply")]
-    cached_source_ledger_sha256: Option<String>,
 
     /// Seconds to pause after each Core match (default 5).
     #[arg(long, default_value_t = 5)]
@@ -137,8 +83,7 @@ pub struct BackfillArgs {
 
     /// Restrict the season inventory to BO3 matches only (is_bo3 = true),
     /// skipping BO1s. A match-selection filter, not a mode: it composes
-    /// with --full-reparse/--apply/--direct-apply/dry-run the same way
-    /// --match-id does, rather than being mutually exclusive with them.
+    /// with --full-reparse the same way --match-id does.
     /// Useful for validating a BO3-specific fix (e.g. the s3_keys
     /// multi-map path) without reparsing an entire season's BO1s too.
     /// Mutually exclusive with --combines: combine matches are always
@@ -238,12 +183,6 @@ struct DemoCandidate {
     displaced_match_id: Option<i64>,
 }
 
-#[derive(Debug)]
-struct Validation {
-    candidate: DemoCandidate,
-    response: Value,
-}
-
 struct AttemptWorkspace {
     root: PathBuf,
     path: PathBuf,
@@ -286,244 +225,20 @@ impl Drop for AttemptWorkspace {
     }
 }
 
-struct ReviewedInventory {
-    checksum: String,
-    ready: HashMap<(i64, String, String), Value>,
-    terminal_matches: HashSet<i64>,
-    terminal_status: HashMap<i64, String>,
-    ready_sets: HashMap<i64, HashSet<(String, String)>>,
-    importable: HashMap<(i64, String, String), Value>,
-    importable_sets: HashMap<i64, HashSet<(String, String)>>,
-    archive_checksums: HashMap<i64, String>,
-}
-
-#[derive(Debug)]
-struct CachedSourceInventory {
-    checksum: String,
-    archive_checksums: HashMap<i64, String>,
-}
-
 impl BackfillArgs {
     fn writes(&self) -> bool {
-        self.apply
-            || self.direct_apply
-            || ((self.full_reparse || self.combines) && self.confirm_season.is_some())
+        self.confirm_season.is_some()
     }
 
     fn mode(&self) -> &'static str {
-        if self.direct_apply {
-            "direct-apply"
-        } else if self.apply {
-            "apply"
-        } else if self.combines {
-            // Distinct mode strings keep combine runs in their own ledger file.
-            if self.confirm_season.is_some() {
-                "combines-full-reparse"
-            } else {
-                "combines-full-reparse-dry-run"
-            }
-        } else if self.full_reparse {
-            if self.confirm_season.is_some() {
-                "full-reparse"
-            } else {
-                "full-reparse-dry-run"
-            }
-        } else {
-            "dry-run"
+        // Distinct mode strings keep combine runs in their own ledger file.
+        match (self.combines, self.writes()) {
+            (true, true) => "combines-full-reparse",
+            (true, false) => "combines-full-reparse-dry-run",
+            (false, true) => "full-reparse",
+            (false, false) => "full-reparse-dry-run",
         }
     }
-}
-
-impl CachedSourceInventory {
-    fn load(args: &BackfillArgs) -> Result<Option<Self>> {
-        let Some(path) = &args.cached_source_ledger else {
-            return Ok(None);
-        };
-        let expected = args.cached_source_ledger_sha256.as_deref().ok_or_else(|| {
-            anyhow!("--cached-source-ledger requires --cached-source-ledger-sha256")
-        })?;
-        let bytes = fs::read(path)?;
-        let checksum = hex::encode(Sha256::digest(&bytes));
-        if checksum != expected {
-            bail!("cached source ledger SHA-256 mismatch");
-        }
-        let content = String::from_utf8(bytes).context("cached source ledger is not UTF-8")?;
-        let mut archive_checksums = HashMap::new();
-        for (line_number, line) in content.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let event: LedgerEvent = serde_json::from_str(line).with_context(|| {
-                format!(
-                    "invalid cached source ledger JSON at line {}",
-                    line_number + 1
-                )
-            })?;
-            if event.schema_version != 1 || event.season != args.season || event.mode != "dry-run" {
-                bail!(
-                    "cached source ledger line {} is not this season's schema-v1 dry run",
-                    line_number + 1
-                );
-            }
-            if matches!(
-                event.status.as_str(),
-                "archive_cached"
-                    | "using_cached_archive"
-                    | "match_complete"
-                    | "skipped_not_repairable"
-            ) {
-                if let Some(value) = event
-                    .evidence
-                    .as_ref()
-                    .and_then(|item| item.get("archiveChecksum"))
-                    .and_then(Value::as_str)
-                {
-                    if archive_checksums
-                        .insert(event.match_id, value.to_owned())
-                        .is_some_and(|previous| previous != value)
-                    {
-                        bail!(
-                            "cached source ledger has conflicting archive checksums for match {}",
-                            event.match_id
-                        );
-                    }
-                }
-            }
-        }
-        Ok(Some(Self {
-            checksum,
-            archive_checksums,
-        }))
-    }
-}
-
-impl ReviewedInventory {
-    fn load(args: &BackfillArgs) -> Result<Option<Self>> {
-        if !args.apply {
-            return Ok(None);
-        }
-        let path = args
-            .reviewed_ledger
-            .as_ref()
-            .ok_or_else(|| anyhow!("--apply requires --reviewed-ledger"))?;
-        let expected = args
-            .reviewed_ledger_sha256
-            .as_deref()
-            .ok_or_else(|| anyhow!("--apply requires --reviewed-ledger-sha256"))?;
-        let bytes = fs::read(path)?;
-        let checksum = hex::encode(Sha256::digest(&bytes));
-        if checksum != expected {
-            bail!("reviewed ledger SHA-256 mismatch");
-        }
-        let content = String::from_utf8(bytes).context("reviewed ledger is not UTF-8")?;
-        let mut ready = HashMap::new();
-        let mut terminal_matches = HashSet::new();
-        let mut terminal_status = HashMap::new();
-        let mut ready_sets: HashMap<i64, HashSet<(String, String)>> = HashMap::new();
-        let mut importable = HashMap::new();
-        let mut importable_sets: HashMap<i64, HashSet<(String, String)>> = HashMap::new();
-        let mut archive_checksums = HashMap::new();
-        for (line_number, line) in content.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let event: LedgerEvent = serde_json::from_str(line).with_context(|| {
-                format!("invalid reviewed ledger JSON at line {}", line_number + 1)
-            })?;
-            if event.schema_version != 1 || event.season != args.season || event.mode != "dry-run" {
-                bail!(
-                    "reviewed ledger line {} is not this season's schema-v1 dry run",
-                    line_number + 1
-                );
-            }
-            if is_terminal_status(&event.status) {
-                terminal_matches.insert(event.match_id);
-                terminal_status.insert(event.match_id, event.status.clone());
-                let checksum = event
-                    .evidence
-                    .as_ref()
-                    .and_then(|value| value.get("archiveChecksum"))
-                    .and_then(Value::as_str);
-                match (event.status.as_str(), checksum) {
-                    ("match_complete" | "skipped_not_repairable", None) => {
-                        bail!("reviewed {} has no archiveChecksum", event.status)
-                    }
-                    // A BO3 skipped_forfeit carries one when it followed archive discovery.
-                    (
-                        "match_complete" | "skipped_not_repairable" | "skipped_forfeit",
-                        Some(checksum),
-                    ) => {
-                        archive_checksums.insert(event.match_id, checksum.to_owned());
-                    }
-                    _ => {}
-                }
-            }
-            if event.status == "demo_validated" {
-                let stats_match_id = event
-                    .stats_match_id
-                    .ok_or_else(|| anyhow!("reviewed demo event has no stats_match_id"))?;
-                let evidence = event
-                    .evidence
-                    .ok_or_else(|| anyhow!("reviewed demo event has no evidence"))?;
-                let demo_checksum = evidence
-                    .get("demoChecksum")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("reviewed demo event has no demoChecksum"))?
-                    .to_owned();
-                let result = evidence
-                    .get("result")
-                    .cloned()
-                    .ok_or_else(|| anyhow!("reviewed demo event has no result"))?;
-                if result.get("classification").and_then(Value::as_str) == Some("ready") {
-                    ready_sets
-                        .entry(event.match_id)
-                        .or_default()
-                        .insert((stats_match_id.clone(), demo_checksum.clone()));
-                    ready.insert((event.match_id, stats_match_id, demo_checksum), result);
-                } else if result.get("classification").and_then(Value::as_str)
-                    == Some("no_matching_candidate")
-                {
-                    importable_sets
-                        .entry(event.match_id)
-                        .or_default()
-                        .insert((stats_match_id.clone(), demo_checksum.clone()));
-                    importable.insert((event.match_id, stats_match_id, demo_checksum), result);
-                }
-            }
-        }
-        Ok(Some(Self {
-            checksum,
-            ready,
-            terminal_matches,
-            terminal_status,
-            ready_sets,
-            importable,
-            importable_sets,
-            archive_checksums,
-        }))
-    }
-}
-
-fn verify_reviewed_terminal(
-    inventory: Option<&ReviewedInventory>,
-    match_id: i64,
-    status: &str,
-) -> Result<()> {
-    if let Some(inventory) = inventory {
-        if inventory.terminal_status.get(&match_id).map(String::as_str) != Some(status)
-            || inventory
-                .ready_sets
-                .get(&match_id)
-                .is_some_and(|set| !set.is_empty())
-            || inventory
-                .importable_sets
-                .get(&match_id)
-                .is_some_and(|set| !set.is_empty())
-        {
-            bail!("current {status} classification differs from reviewed inventory");
-        }
-    }
-    Ok(())
 }
 
 struct Ledger {
@@ -541,30 +256,6 @@ fn is_terminal_status(status: &str) -> bool {
             | "artifact_missing"
             | "artifact_unsupported"
     )
-}
-
-fn is_clean_non_repairable(classification: Option<&str>) -> bool {
-    matches!(
-        classification,
-        Some("ingest_incomplete" | "fingerprint_mismatch" | "ambiguous")
-    )
-}
-
-fn verify_reviewed_import(reviewed: &Value, current: &Value) -> Result<()> {
-    for field in [
-        "sourceChecksum",
-        "parserOutputChecksum",
-        "parserVersion",
-        "parsedSubtreeHash",
-    ] {
-        if reviewed.get(field).and_then(Value::as_str).is_none() {
-            bail!("reviewed missing-match candidate omitted {field}");
-        }
-        if reviewed.get(field) != current.get(field) {
-            bail!("current missing-match validation differs from reviewed inventory at {field}");
-        }
-    }
-    Ok(())
 }
 
 fn parse_full_import_response(status: StatusCode, body: &str) -> Result<Value> {
@@ -703,17 +394,6 @@ fn event(
     }
 }
 
-fn canonical_output_path(path: &Path) -> Result<PathBuf> {
-    if path.exists() {
-        return Ok(fs::canonicalize(path)?);
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("invalid ledger path"))?;
-    Ok(fs::canonicalize(parent)?.join(name))
-}
-
 /// Whether a Core match should be processed this run, given the two
 /// orthogonal match-selection filters: `--bo3-only` (skip BO1s) and
 /// `--match-id` (process only the named matches, repeatable; empty means
@@ -815,8 +495,8 @@ struct CombineMatchRow {
 
 /// Fetches a season's Combine and FA Colo matches, shaped as
 /// CoreMatch so the rest of the reparse pipeline (discover_demos,
-/// process_match, the Ledger) can be reused unchanged. Combines have no
-/// BO3/round-repair concept: every combine is a single map, so is_bo3 is
+/// process_match, the Ledger) can be reused unchanged. Every combine is a
+/// single map, so is_bo3 is
 /// always false, map_count is always 1, and the forfeit guard is empty
 /// (Combines have no forfeits).
 ///
@@ -1202,35 +882,6 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-fn checksum_matched_cached_archive(
-    match_root: &Path,
-    current_attempt: &Path,
-    extension: &str,
-    expected_checksum: Option<&str>,
-) -> Result<Option<PathBuf>> {
-    if expected_checksum.is_none() {
-        return Ok(None);
-    }
-    let expected_name = format!("archive.{extension}");
-    for entry in WalkDir::new(match_root).min_depth(2).max_depth(2) {
-        let entry = entry?;
-        if !entry.file_type().is_file()
-            || entry.file_name().to_string_lossy() != expected_name
-            || entry.path().starts_with(current_attempt)
-        {
-            continue;
-        }
-        let checksum_matches = expected_checksum
-            .map(|expected| sha256_file(entry.path()).map(|actual| actual == expected))
-            .transpose()?
-            .unwrap_or(false);
-        if checksum_matches {
-            return Ok(Some(entry.path().to_path_buf()));
-        }
-    }
-    Ok(None)
-}
-
 /// A filename id is this match's own when it is the Core id or, for a demo
 /// archived before the Combine merge, its legacy Combine id.
 fn displaced_id(core_match: &CoreMatch, embedded_id: Option<i64>) -> Option<i64> {
@@ -1512,26 +1163,13 @@ fn discover_single_map_demo(
 /// until a demo is found for it.
 ///
 /// `archive_checksum` is the inspected archive's, when the skip followed
-/// discovery. A reviewed skip that recorded one is reproduced only with that
-/// archive, so a URL removed or broken since review cannot skip it unverified.
+/// discovery.
 fn append_forfeit_skip(
     args: &BackfillArgs,
     ledger: &mut Ledger,
     core_match: &CoreMatch,
-    reviewed_inventory: Option<&ReviewedInventory>,
     archive_checksum: Option<&str>,
 ) -> Result<()> {
-    verify_reviewed_terminal(reviewed_inventory, core_match.match_id, "skipped_forfeit")?;
-    if let Some(reviewed) = reviewed_inventory
-        .and_then(|inventory| inventory.archive_checksums.get(&core_match.match_id))
-    {
-        if archive_checksum != Some(reviewed.as_str()) {
-            bail!(
-                "reviewed skipped_forfeit verified archive {reviewed}; this apply did not \
-                 (archive checksum differs from reviewed inventory)"
-            );
-        }
-    }
     ledger.append(event(
         args,
         core_match.match_id,
@@ -1613,100 +1251,12 @@ fn api_path(args: &BackfillArgs, demo: &Path) -> Result<String> {
         .to_string())
 }
 
-async fn repair_request(
-    client: &Client,
-    args: &BackfillArgs,
-    token: &str,
-    core_match: &CoreMatch,
-    demo: &DemoCandidate,
-    dry_run: bool,
-    archive_checksum: &str,
-    archive_object_key: &str,
-    reviewed: Option<&Value>,
-    inventory_checksum: Option<&str>,
-) -> Result<Value> {
-    let stats_url = env::var("STATS_API_URL").context("STATS_API_URL is required")?;
-    let parser_version = args
-        .parser_version
-        .as_deref()
-        .context("--parser-version is required for round-repair mode")?;
-    let mut body = json!({
-        "path": api_path(args, &demo.path)?,
-        "statsMatchId": demo.stats_match_id,
-        "matchDate": core_match.match_date,
-        "dryRun": dry_run,
-        "parserVersion": parser_version,
-        "source": {
-            "archiveChecksum": archive_checksum,
-            "objectKey": archive_object_key,
-            "candidateFilename": demo.relative_path,
-            "inventoryChecksum": inventory_checksum,
-        }
-    });
-    if !dry_run {
-        let reviewed = reviewed.ok_or_else(|| anyhow!("apply requires dry-run evidence"))?;
-        let stored = reviewed
-            .get("storedFingerprintHash")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("dry-run response omitted storedFingerprintHash"))?;
-        let subtree = reviewed
-            .get("currentSubtreeHash")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("dry-run response omitted currentSubtreeHash"))?;
-        let parser_output = reviewed
-            .get("parserOutputChecksum")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("dry-run response omitted parserOutputChecksum"))?;
-        let parsed_subtree = reviewed
-            .get("parsedSubtreeHash")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("dry-run response omitted parsedSubtreeHash"))?;
-        let idempotency_key = hex::encode(Sha256::digest(format!(
-            "v3\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
-            demo.stats_match_id,
-            demo.checksum,
-            parser_version,
-            core_match.match_date,
-            stored,
-            subtree,
-            parser_output,
-            parsed_subtree,
-            inventory_checksum.unwrap_or_default(),
-        )));
-        body["expectedDemoChecksum"] = json!(demo.checksum);
-        body["expectedParserOutputChecksum"] = json!(parser_output);
-        body["expectedParsedSubtreeHash"] = json!(parsed_subtree);
-        body["expectedStoredFingerprintHash"] = json!(stored);
-        body["expectedCurrentSubtreeHash"] = json!(subtree);
-        body["idempotencyKey"] = json!(idempotency_key);
-    }
-    let response = client
-        .post(format!(
-            "{}/api/repair-round-stats",
-            stats_url.trim_end_matches('/')
-        ))
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await?;
-    let status = response.status();
-    let value: Value = response
-        .json()
-        .await
-        .context("Stats repair endpoint returned non-JSON")?;
-    if !status.is_success() {
-        bail!("Stats repair endpoint returned {status}: {value}");
-    }
-    Ok(value)
-}
-
 async fn full_import_request(
     client: &Client,
     args: &BackfillArgs,
     token: &str,
     core_match: &CoreMatch,
     demo: &DemoCandidate,
-    create_only: bool,
 ) -> Result<Value> {
     let stats_url = env::var("STATS_API_URL").context("STATS_API_URL is required")?;
     let match_type = crate::stats_match_type(&core_match.match_type, core_match.is_playoff)
@@ -1734,7 +1284,7 @@ async fn full_import_request(
             "historical-recovery-s{}-core{}-stats{}",
             args.season, core_match.match_id, match_id
         ),
-        "createOnly": create_only,
+        "createOnly": false,
         "fixCoreScores": false,
         "fixTeamNames": false,
     });
@@ -1912,8 +1462,7 @@ async fn process_full_reparse_s3_keys(
 
     if demos.is_empty() {
         if core_match.map_guard.whole_match_skipped() {
-            // --full-reparse has no reviewed inventory.
-            append_forfeit_skip(args, ledger, core_match, None, None)?;
+            append_forfeit_skip(args, ledger, core_match, None)?;
         } else {
             ledger.append(event(
                 args,
@@ -1930,8 +1479,7 @@ async fn process_full_reparse_s3_keys(
 
     for demo in &demos {
         if args.writes() {
-            let response =
-                full_import_request(client, args, token, core_match, demo, false).await?;
+            let response = full_import_request(client, args, token, core_match, demo).await?;
             ledger.append(event(
                 args,
                 core_match.match_id,
@@ -1993,14 +1541,12 @@ async fn process_match(
     ledger: &mut Ledger,
     core_match: &CoreMatch,
     season_match_ids: &HashSet<i64>,
-    reviewed_inventory: Option<&ReviewedInventory>,
-    cached_source_inventory: Option<&CachedSourceInventory>,
     existing_stats_ids: &[stats_ids::StatsMatch],
 ) -> Result<()> {
     // A BO3 decides this after its demos are resolved to maps (below): a map
     // reversed through Core's mutation reads as unplayed until its demo is found.
     if !core_match.is_bo3 && core_match.map_guard.whole_match_skipped() {
-        return append_forfeit_skip(args, ledger, core_match, reviewed_inventory, None);
+        return append_forfeit_skip(args, ledger, core_match, None);
     }
     if core_match.is_bo3 {
         let stale = stats_ids::stale(
@@ -2010,11 +1556,6 @@ async fn process_match(
             None,
         );
         if !stale.is_empty() {
-            verify_reviewed_terminal(
-                reviewed_inventory,
-                core_match.match_id,
-                "legacy_rekey_required",
-            )?;
             return ledger.append(event(
                 args,
                 core_match.match_id,
@@ -2036,18 +1577,11 @@ async fn process_match(
             ));
         }
     }
-    // --full-reparse only, and BO3 only: prefer the canonical per-map
-    // s3_keys array over the legacy single-map demo_url when it is present
-    // *and* validates cleanly against Core's scored maps. This is gated to
-    // full-reparse because round-repair's reviewed-ledger/idempotency-key
-    // machinery (ReviewedInventory.archive_checksums, repair_request's v3
-    // idempotency key) is keyed on exactly one archive per match; extending
-    // it to N archives would need a reviewed-ledger schema change and
-    // invalidate every previously-reviewed ledger. full-reparse has no such
-    // attestation flow (add-match reparses are safe to rerun), so it can
-    // take the multi-archive path safely.
+    // BO3 only: prefer the canonical per-map s3_keys array over the legacy
+    // single-map demo_url when it is present *and* validates cleanly against
+    // Core's scored maps.
     //
-    // It is also gated to is_bo3: CSC-Core populates a one-entry s3_keys
+    // It is gated to is_bo3: CSC-Core populates a one-entry s3_keys
     // array for BO1s too, but discover_single_map_demo always builds
     // stats_match_id as `{match_id}_{map_index}` — the BO3 suffix
     // convention. Taking this path for a BO1 would import under the wrong
@@ -2067,7 +1601,7 @@ async fn process_match(
     // (including a malformed s3_keys value itself) logs a clear
     // (non-terminal) ledger event and falls through to the legacy demo_url
     // path below, same as a match with no s3_keys at all.
-    if args.full_reparse && core_match.is_bo3 {
+    if core_match.is_bo3 {
         let artifacts = match map_artifacts(core_match) {
             Ok(artifacts) => artifacts,
             Err(error) => {
@@ -2126,9 +1660,8 @@ async fn process_match(
     }
     let Some(raw_url) = &core_match.demo_url else {
         if core_match.map_guard.whole_match_skipped() {
-            return append_forfeit_skip(args, ledger, core_match, reviewed_inventory, None);
+            return append_forfeit_skip(args, ledger, core_match, None);
         }
-        verify_reviewed_terminal(reviewed_inventory, core_match.match_id, "artifact_missing")?;
         ledger.append(event(
             args,
             core_match.match_id,
@@ -2143,13 +1676,8 @@ async fn process_match(
         Ok(url) => url,
         Err(error) => {
             if core_match.map_guard.whole_match_skipped() {
-                return append_forfeit_skip(args, ledger, core_match, reviewed_inventory, None);
+                return append_forfeit_skip(args, ledger, core_match, None);
             }
-            verify_reviewed_terminal(
-                reviewed_inventory,
-                core_match.match_id,
-                "artifact_unsupported",
-            )?;
             ledger.append(event(
                 args,
                 core_match.match_id,
@@ -2180,86 +1708,33 @@ async fn process_match(
     } else {
         "7z"
     };
-    let expected_archive_checksum = reviewed_inventory
-        .and_then(|inventory| {
-            inventory
-                .archive_checksums
-                .get(&core_match.match_id)
-                .map(String::as_str)
-        })
-        .or_else(|| {
-            cached_source_inventory.and_then(|inventory| {
-                inventory
-                    .archive_checksums
-                    .get(&core_match.match_id)
-                    .map(String::as_str)
-            })
-        });
-    let cached_archive = checksum_matched_cached_archive(
-        &match_root,
-        &match_workspace,
-        extension,
-        expected_archive_checksum,
-    )?;
-    let (archive_path, archive_checksum) = if let Some(cached_archive) = cached_archive {
-        let checksum = sha256_file(&cached_archive)?;
-        let evidence = if let Some(source) = cached_source_inventory {
-            json!({
-                "archiveChecksum": checksum,
-                "sourceInventoryChecksum": source.checksum,
-            })
-        } else {
-            json!({ "archiveChecksum": checksum })
-        };
-        ledger.append(event(
-            args,
-            core_match.match_id,
-            "using_cached_archive",
-            None,
-            Some(cached_archive.to_string_lossy().to_string()),
-            Some(evidence),
-        ))?;
-        (cached_archive, checksum)
-    } else {
-        let archive_path = match_workspace.join(format!("archive.{extension}"));
-        ledger.append(event(
-            args,
-            core_match.match_id,
-            "downloading",
-            None,
-            None,
-            None,
-        ))?;
-        let checksum = download_archive(
-            client,
-            &url,
-            &archive_path,
-            args.max_archive_gib.saturating_mul(1024 * 1024 * 1024),
-        )
-        .await?;
-        ledger.append(event(
-            args,
-            core_match.match_id,
-            "archive_cached",
-            None,
-            Some(archive_path.to_string_lossy().to_string()),
-            Some(json!({
-                "archiveChecksum": checksum,
-                "objectKey": url.path(),
-            })),
-        ))?;
-        (archive_path, checksum)
-    };
-    if let Some(reviewed) = reviewed_inventory {
-        if reviewed
-            .archive_checksums
-            .get(&core_match.match_id)
-            .map(String::as_str)
-            != Some(archive_checksum.as_str())
-        {
-            bail!("archive checksum differs from reviewed inventory");
-        }
-    }
+    let archive_path = match_workspace.join(format!("archive.{extension}"));
+    ledger.append(event(
+        args,
+        core_match.match_id,
+        "downloading",
+        None,
+        None,
+        None,
+    ))?;
+    let archive_checksum = download_archive(
+        client,
+        &url,
+        &archive_path,
+        args.max_archive_gib.saturating_mul(1024 * 1024 * 1024),
+    )
+    .await?;
+    ledger.append(event(
+        args,
+        core_match.match_id,
+        "archive_cached",
+        None,
+        Some(archive_path.to_string_lossy().to_string()),
+        Some(json!({
+            "archiveChecksum": archive_checksum,
+            "objectKey": url.path(),
+        })),
+    ))?;
     inspect_archive(
         &archive_path,
         args.max_archive_members,
@@ -2289,392 +1764,73 @@ async fn process_match(
 
     let demos = skip_guarded_demos(args, ledger, core_match, demos)?;
     if demos.is_empty() && core_match.map_guard.whole_match_skipped() {
-        append_forfeit_skip(
-            args,
-            ledger,
-            core_match,
-            reviewed_inventory,
-            Some(&archive_checksum),
-        )?;
+        append_forfeit_skip(args, ledger, core_match, Some(&archive_checksum))?;
         attempt_workspace.finish(args.keep_successful || args.keep_all)?;
         return Ok(());
     }
 
-    if args.full_reparse || args.combines {
-        if demos.is_empty() {
-            ledger.append(event(
-                args,
-                core_match.match_id,
-                "skipped_not_repairable",
-                None,
-                Some("no demos discovered in archive".to_owned()),
-                Some(json!({ "archiveChecksum": archive_checksum })),
-            ))?;
-            attempt_workspace.finish(args.keep_successful || args.keep_all)?;
-            return Ok(());
-        }
-        for demo in &demos {
-            if args.writes() {
-                let response =
-                    full_import_request(client, args, token, core_match, demo, false).await?;
-                ledger.append(event(
-                    args,
-                    core_match.match_id,
-                    "full_reparse_applied",
-                    Some(demo.stats_match_id.clone()),
-                    None,
-                    Some(json!({
-                        "demo": demo.relative_path,
-                        "demoChecksum": demo.checksum,
-                        "identitySource": demo.identity_source,
-                        "displacedMatchId": demo.displaced_match_id,
-                        "result": response,
-                    })),
-                ))?;
-            } else {
-                ledger.append(event(
-                    args,
-                    core_match.match_id,
-                    "full_reparse_planned",
-                    Some(demo.stats_match_id.clone()),
-                    None,
-                    Some(json!({
-                        "demo": demo.relative_path,
-                        "demoChecksum": demo.checksum,
-                        "identitySource": demo.identity_source,
-                        "displacedMatchId": demo.displaced_match_id,
-                    })),
-                ))?;
-            }
-        }
-        ledger.append(event(
-            args,
-            core_match.match_id,
-            "match_complete",
-            None,
-            Some(format!(
-                "{} map(s) {}",
-                demos.len(),
-                if args.writes() {
-                    "reparsed"
-                } else {
-                    "validated for full reparse"
-                }
-            )),
-            Some(json!({
-                "archiveChecksum": archive_checksum,
-                "targets": demos.iter().map(|d| d.stats_match_id.clone()).collect::<Vec<_>>(),
-            })),
-        ))?;
-        attempt_workspace.finish(args.keep_successful || args.keep_all)?;
-        return Ok(());
-    }
-
-    let mut validations = Vec::new();
-    for demo in demos {
-        let response = repair_request(
-            client,
-            args,
-            token,
-            core_match,
-            &demo,
-            true,
-            &archive_checksum,
-            url.path(),
-            None,
-            None,
-        )
-        .await?;
-        ledger.append(event(
-            args,
-            core_match.match_id,
-            "demo_validated",
-            Some(demo.stats_match_id.clone()),
-            None,
-            Some(json!({
-                "demo": demo.relative_path,
-                "demoChecksum": demo.checksum,
-                "identitySource": demo.identity_source,
-                "displacedMatchId": demo.displaced_match_id,
-                "coreMatch": {
-                    "matchId": core_match.match_id,
-                    "season": args.season,
-                    "matchDay": core_match.match_day,
-                    "tier": core_match.tier,
-                    "isBo3": core_match.is_bo3,
-                },
-                "result": response,
-            })),
-        ))?;
-        validations.push(Validation {
-            candidate: demo,
-            response,
-        });
-    }
-
-    let mut ready_by_target: HashMap<String, Vec<&Validation>> = HashMap::new();
-    let mut importable_by_target: HashMap<String, Vec<&Validation>> = HashMap::new();
-    for validation in &validations {
-        let classification = validation
-            .response
-            .get("classification")
-            .and_then(Value::as_str);
-        match classification {
-            Some("ready") => ready_by_target
-                .entry(validation.candidate.stats_match_id.clone())
-                .or_default()
-                .push(validation),
-            Some("no_matching_candidate") => importable_by_target
-                .entry(validation.candidate.stats_match_id.clone())
-                .or_default()
-                .push(validation),
-            _ => {}
-        }
-    }
-    let targets: HashSet<_> = validations
-        .iter()
-        .map(|item| item.candidate.stats_match_id.clone())
-        .collect();
-    let mut ordered_targets = targets.iter().cloned().collect::<Vec<_>>();
-    ordered_targets.sort();
-    if let Some(reviewed) = reviewed_inventory {
-        let current = validations
-            .iter()
-            .filter(|item| {
-                item.response.get("classification").and_then(Value::as_str) == Some("ready")
-            })
-            .map(|item| {
-                (
-                    item.candidate.stats_match_id.clone(),
-                    item.candidate.checksum.clone(),
-                )
-            })
-            .collect::<HashSet<_>>();
-        let reviewed_ready = reviewed
-            .ready_sets
-            .get(&core_match.match_id)
-            .cloned()
-            .unwrap_or_default();
-        if reviewed_ready != current {
-            bail!("current ready candidate set differs from reviewed inventory");
-        }
-        let current_importable = validations
-            .iter()
-            .filter(|item| {
-                item.response.get("classification").and_then(Value::as_str)
-                    == Some("no_matching_candidate")
-            })
-            .map(|item| {
-                (
-                    item.candidate.stats_match_id.clone(),
-                    item.candidate.checksum.clone(),
-                )
-            })
-            .collect::<HashSet<_>>();
-        let reviewed_importable = reviewed
-            .importable_sets
-            .get(&core_match.match_id)
-            .cloned()
-            .unwrap_or_default();
-        if reviewed_importable != current_importable {
-            bail!("current missing-match import set differs from reviewed inventory");
-        }
-    }
-    let mut skipped_targets = Vec::new();
-    for target in &ordered_targets {
-        let ready_count = ready_by_target.get(target).map(Vec::len).unwrap_or(0);
-        let import_count = importable_by_target.get(target).map(Vec::len).unwrap_or(0);
-        match ready_count + import_count {
-            1 => {}
-            0 => {
-                let candidates = validations
-                    .iter()
-                    .filter(|item| item.candidate.stats_match_id == *target)
-                    .collect::<Vec<_>>();
-                let mut classifications = candidates
-                    .iter()
-                    .filter_map(|item| {
-                        item.response
-                            .get("classification")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .collect::<Vec<_>>();
-                classifications.sort();
-                classifications.dedup();
-                if candidates.is_empty()
-                    || !candidates.iter().all(|item| {
-                        is_clean_non_repairable(
-                            item.response.get("classification").and_then(Value::as_str),
-                        )
-                    })
-                {
-                    bail!("Stats map {target} has no ready or clean non-repairable verdict");
-                }
-                skipped_targets.push(json!({
-                    "statsMatchId": target,
-                    "classifications": classifications,
-                }));
-            }
-            count => {
-                bail!("{count} demos fingerprint the same Stats map {target}; source is ambiguous")
-            }
-        }
-    }
-
-    if ready_by_target.is_empty() && importable_by_target.is_empty() {
-        verify_reviewed_terminal(
-            reviewed_inventory,
-            core_match.match_id,
-            "skipped_not_repairable",
-        )?;
+    if demos.is_empty() {
         ledger.append(event(
             args,
             core_match.match_id,
             "skipped_not_repairable",
             None,
-            Some("all discovered maps received clean non-repairable verdicts".to_owned()),
-            Some(json!({
-                "archiveChecksum": archive_checksum,
-                "targets": skipped_targets,
-            })),
+            Some("no demos discovered in archive".to_owned()),
+            Some(json!({ "archiveChecksum": archive_checksum })),
         ))?;
         attempt_workspace.finish(args.keep_successful || args.keep_all)?;
         return Ok(());
     }
-
-    if args.writes() {
-        for target in &ordered_targets {
-            let Some(validations) = ready_by_target.get(target) else {
-                continue;
-            };
-            let validation = validations[0];
-            let apply_evidence = if let Some(inventory) = reviewed_inventory {
-                let reviewed = inventory
-                    .ready
-                    .get(&(
-                        core_match.match_id,
-                        validation.candidate.stats_match_id.clone(),
-                        validation.candidate.checksum.clone(),
-                    ))
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "ready candidate {} is absent from the reviewed dry-run inventory",
-                            validation.candidate.stats_match_id,
-                        )
-                    })?;
-                for field in [
-                    "sourceChecksum",
-                    "parserOutputChecksum",
-                    "parserVersion",
-                    "matchDate",
-                    "storedFingerprintHash",
-                    "parsedSubtreeHash",
-                ] {
-                    if reviewed.get(field) != validation.response.get(field) {
-                        bail!("current validation differs from reviewed inventory at {field}");
-                    }
-                }
-                let current_subtree = validation.response.get("currentSubtreeHash");
-                if current_subtree != reviewed.get("currentSubtreeHash")
-                    && current_subtree != reviewed.get("parsedSubtreeHash")
-                {
-                    bail!("current subtree is neither the reviewed before-state nor verified repaired state");
-                }
-                reviewed
-            } else {
-                &validation.response
-            };
-            let response = repair_request(
-                client,
-                args,
-                token,
-                core_match,
-                &validation.candidate,
-                false,
-                &archive_checksum,
-                url.path(),
-                Some(apply_evidence),
-                reviewed_inventory.map(|inventory| inventory.checksum.as_str()),
-            )
-            .await?;
-            let classification = response
-                .get("classification")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            if !matches!(classification, "repaired" | "already_verified") {
-                bail!("apply returned non-terminal classification {classification}");
-            }
+    for demo in &demos {
+        if args.writes() {
+            let response = full_import_request(client, args, token, core_match, demo).await?;
             ledger.append(event(
                 args,
                 core_match.match_id,
-                "demo_repaired",
-                Some(validation.candidate.stats_match_id.clone()),
+                "full_reparse_applied",
+                Some(demo.stats_match_id.clone()),
                 None,
-                Some(response),
+                Some(json!({
+                    "demo": demo.relative_path,
+                    "demoChecksum": demo.checksum,
+                    "identitySource": demo.identity_source,
+                    "displacedMatchId": demo.displaced_match_id,
+                    "result": response,
+                })),
             ))?;
-        }
-        for target in &ordered_targets {
-            let Some(validations) = importable_by_target.get(target) else {
-                continue;
-            };
-            let validation = validations[0];
-            if let Some(inventory) = reviewed_inventory {
-                let reviewed = inventory
-                    .importable
-                    .get(&(
-                        core_match.match_id,
-                        validation.candidate.stats_match_id.clone(),
-                        validation.candidate.checksum.clone(),
-                    ))
-                    .ok_or_else(|| {
-                        anyhow!(
-                        "missing-match candidate {} is absent from the reviewed dry-run inventory",
-                        validation.candidate.stats_match_id,
-                    )
-                    })?;
-                verify_reviewed_import(reviewed, &validation.response)?;
-            }
-            let response =
-                full_import_request(client, args, token, core_match, &validation.candidate, true)
-                    .await?;
+        } else {
             ledger.append(event(
                 args,
                 core_match.match_id,
-                "demo_imported",
-                Some(validation.candidate.stats_match_id.clone()),
+                "full_reparse_planned",
+                Some(demo.stats_match_id.clone()),
                 None,
-                Some(response),
+                Some(json!({
+                    "demo": demo.relative_path,
+                    "demoChecksum": demo.checksum,
+                    "identitySource": demo.identity_source,
+                    "displacedMatchId": demo.displaced_match_id,
+                })),
             ))?;
         }
     }
-
     ledger.append(event(
         args,
         core_match.match_id,
         "match_complete",
         None,
         Some(format!(
-            "{} repair candidate(s) {}, {} missing map(s) {}, {} map(s) skipped as not repairable",
-            ready_by_target.len(),
+            "{} map(s) {}",
+            demos.len(),
             if args.writes() {
-                "repaired"
+                "reparsed"
             } else {
-                "validated"
-            },
-            importable_by_target.len(),
-            if args.writes() {
-                "imported"
-            } else {
-                "validated for create-only import"
-            },
-            skipped_targets.len()
+                "validated for full reparse"
+            }
         )),
         Some(json!({
             "archiveChecksum": archive_checksum,
-            "skippedTargets": skipped_targets,
-            "repairTargets": ready_by_target.keys().collect::<Vec<_>>(),
-            "importTargets": importable_by_target.keys().collect::<Vec<_>>(),
+            "targets": demos.iter().map(|d| d.stats_match_id.clone()).collect::<Vec<_>>(),
         })),
     ))?;
     attempt_workspace.finish(args.keep_successful || args.keep_all)?;
@@ -2686,18 +1842,8 @@ pub async fn run(args: BackfillArgs) -> Result<()> {
         bail!("--season must be positive");
     }
     if args.writes() && args.confirm_season != Some(args.season) {
-        bail!(
-            "--apply, --direct-apply, --full-reparse, and --combines require --confirm-season {}",
-            args.season
-        );
+        bail!("--confirm-season must equal --season {}", args.season);
     }
-    if !args.writes() && args.confirm_season.is_some() {
-        bail!(
-            "--confirm-season is only valid with --apply, --direct-apply, --full-reparse, or --combines"
-        );
-    }
-    let reviewed_inventory = ReviewedInventory::load(&args)?;
-    let cached_source_inventory = CachedSourceInventory::load(&args)?;
     if args.max_archive_gib == 0 || args.max_extracted_gib == 0 || args.max_archive_members == 0 {
         bail!("archive size/member limits must be positive");
     }
@@ -2711,16 +1857,6 @@ pub async fn run(args: BackfillArgs) -> Result<()> {
         args.workspace
             .join(format!("season-{}-{}.jsonl", args.season, args.mode()))
     });
-    if let Some(reviewed_path) = &args.reviewed_ledger {
-        if fs::canonicalize(reviewed_path)? == canonical_output_path(&ledger_path)? {
-            bail!("--ledger must not overwrite the immutable --reviewed-ledger");
-        }
-    }
-    if let Some(source_path) = &args.cached_source_ledger {
-        if fs::canonicalize(source_path)? == canonical_output_path(&ledger_path)? {
-            bail!("--ledger must not overwrite the immutable --cached-source-ledger");
-        }
-    }
     let mut ledger = Ledger::open(ledger_path)?;
     let token = env::var("STATS_API_TOKEN").context("STATS_API_TOKEN is required")?;
     let stats_url = env::var("STATS_API_URL").context("STATS_API_URL is required")?;
@@ -2730,10 +1866,10 @@ pub async fn run(args: BackfillArgs) -> Result<()> {
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30 * 60))
         // Allowlisted archive URLs and the internal Stats endpoint are direct.
-        // Refusing redirects prevents a trusted URL from redirecting a repair
-        // run to an unreviewed host.
+        // Refusing redirects prevents a trusted URL from redirecting a
+        // run to another host.
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("csc-stats-historical-round-repair/1")
+        .user_agent("csc-stats-backfill/1")
         .build()?;
     let mode = args.mode();
     let selected: HashSet<i64> = args.match_id.iter().copied().collect();
@@ -2757,29 +1893,6 @@ pub async fn run(args: BackfillArgs) -> Result<()> {
             args.season,
             missing_selected
         );
-    }
-    if let Some(inventory) = &reviewed_inventory {
-        // Must match the same is_selected() filter the processing loop below
-        // uses, not the full unfiltered `available` set — otherwise a
-        // filtered dry run (e.g. --bo3-only with no --match-id) never
-        // produces terminal ledger entries for the matches it skipped, and
-        // this check would then demand review coverage the dry run never
-        // could have produced, failing every apply run before it starts.
-        let required_review: HashSet<i64> = matches
-            .iter()
-            .filter(|item| is_selected(item, args.bo3_only, &selected))
-            .map(|item| item.match_id)
-            .collect();
-        let missing_review = required_review
-            .difference(&inventory.terminal_matches)
-            .copied()
-            .collect::<Vec<_>>();
-        if !missing_review.is_empty() {
-            bail!(
-                "reviewed dry-run inventory is incomplete: {} season match(es) lack a terminal classification",
-                missing_review.len()
-            );
-        }
     }
     println!(
         "Season {}: {} Core matches found{}; mode={mode}; concurrency=1",
@@ -2829,8 +1942,6 @@ pub async fn run(args: BackfillArgs) -> Result<()> {
                 &mut ledger,
                 &core_match,
                 &season_match_ids,
-                reviewed_inventory.as_ref(),
-                cached_source_inventory.as_ref(),
                 &existing_stats_ids,
             )
             .await
@@ -2925,19 +2036,12 @@ mod tests {
     fn backfill_args(workspace: &Path) -> BackfillArgs {
         BackfillArgs {
             season: 18,
-            apply: false,
-            direct_apply: false,
             full_reparse: false,
             combines: false,
             confirm_season: None,
-            parser_version: Some("test-parser".to_owned()),
             workspace: workspace.to_path_buf(),
             api_path_root: workspace.to_path_buf(),
             ledger: None,
-            reviewed_ledger: None,
-            reviewed_ledger_sha256: None,
-            cached_source_ledger: None,
-            cached_source_ledger_sha256: None,
             pause_seconds: 0,
             limit: None,
             match_id: Vec::new(),
@@ -2951,54 +2055,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_apply_is_explicit_and_supports_checksum_bound_cache_reuse() {
-        let command = BackfillArgs::augment_args(Command::new("backfill"));
-        let matches = command
-            .try_get_matches_from([
-                "backfill",
-                "--season",
-                "12",
-                "--direct-apply",
-                "--confirm-season",
-                "12",
-                "--parser-version",
-                "test-parser",
-                "--api-path-root",
-                "/round-repair-work",
-                "--cached-source-ledger",
-                "/tmp/source.jsonl",
-                "--cached-source-ledger-sha256",
-                "checksum",
-            ])
-            .unwrap();
-        let args = BackfillArgs::from_arg_matches(&matches).unwrap();
-        assert!(args.writes());
-        assert_eq!(args.mode(), "direct-apply");
-        assert!(args.cached_source_ledger.is_some());
-    }
-
-    #[test]
-    fn direct_apply_conflicts_with_reviewed_apply() {
-        let command = BackfillArgs::augment_args(Command::new("backfill"));
-        assert!(command
-            .try_get_matches_from([
-                "backfill",
-                "--season",
-                "12",
-                "--apply",
-                "--direct-apply",
-                "--confirm-season",
-                "12",
-                "--parser-version",
-                "test-parser",
-                "--api-path-root",
-                "/round-repair-work",
-            ])
-            .is_err());
-    }
-
-    #[test]
-    fn full_reparse_does_not_require_parser_version_and_defaults_to_dry_run() {
+    fn full_reparse_defaults_to_dry_run() {
         let command = BackfillArgs::augment_args(Command::new("backfill"));
         let matches = command
             .try_get_matches_from([
@@ -3011,7 +2068,6 @@ mod tests {
             ])
             .unwrap();
         let args = BackfillArgs::from_arg_matches(&matches).unwrap();
-        assert!(args.parser_version.is_none());
         assert!(!args.writes());
         assert_eq!(args.mode(), "full-reparse-dry-run");
     }
@@ -3037,35 +2093,7 @@ mod tests {
     }
 
     #[test]
-    fn full_reparse_conflicts_with_round_repair_modes() {
-        let command = BackfillArgs::augment_args(Command::new("backfill"));
-        assert!(command
-            .clone()
-            .try_get_matches_from([
-                "backfill",
-                "--season",
-                "12",
-                "--full-reparse",
-                "--apply",
-                "--api-path-root",
-                "/round-repair-work",
-            ])
-            .is_err());
-        assert!(command
-            .try_get_matches_from([
-                "backfill",
-                "--season",
-                "12",
-                "--full-reparse",
-                "--direct-apply",
-                "--api-path-root",
-                "/round-repair-work",
-            ])
-            .is_err());
-    }
-
-    #[test]
-    fn combines_does_not_require_parser_version_and_defaults_to_dry_run() {
+    fn combines_defaults_to_dry_run() {
         let command = BackfillArgs::augment_args(Command::new("backfill"));
         let matches = command
             .try_get_matches_from([
@@ -3078,7 +2106,6 @@ mod tests {
             ])
             .unwrap();
         let args = BackfillArgs::from_arg_matches(&matches).unwrap();
-        assert!(args.parser_version.is_none());
         assert!(!args.writes());
         assert_eq!(args.mode(), "combines-full-reparse-dry-run");
     }
@@ -3104,7 +2131,7 @@ mod tests {
     }
 
     #[test]
-    fn combines_conflicts_with_full_reparse_and_round_repair_modes() {
+    fn a_run_is_either_full_reparse_or_combines() {
         let command = BackfillArgs::augment_args(Command::new("backfill"));
         assert!(command
             .clone()
@@ -3119,24 +2146,10 @@ mod tests {
             ])
             .is_err());
         assert!(command
-            .clone()
             .try_get_matches_from([
                 "backfill",
                 "--season",
                 "12",
-                "--combines",
-                "--apply",
-                "--api-path-root",
-                "/round-repair-work",
-            ])
-            .is_err());
-        assert!(command
-            .try_get_matches_from([
-                "backfill",
-                "--season",
-                "12",
-                "--combines",
-                "--direct-apply",
                 "--api-path-root",
                 "/round-repair-work",
             ])
@@ -3279,12 +2292,8 @@ mod tests {
 
     #[test]
     fn bo3_only_is_a_match_selection_filter_not_a_mode() {
-        // --bo3-only must compose with every mode (dry-run, --full-reparse,
-        // --apply, --direct-apply) rather than conflicting with any of
-        // them, the same way --match-id does.
         let command = BackfillArgs::augment_args(Command::new("backfill"));
         let matches = command
-            .clone()
             .try_get_matches_from([
                 "backfill",
                 "--season",
@@ -3293,25 +2302,6 @@ mod tests {
                 "--full-reparse",
                 "--confirm-season",
                 "12",
-                "--api-path-root",
-                "/round-repair-work",
-            ])
-            .unwrap();
-        let args = BackfillArgs::from_arg_matches(&matches).unwrap();
-        assert!(args.bo3_only);
-        assert!(args.writes());
-
-        let matches = command
-            .try_get_matches_from([
-                "backfill",
-                "--season",
-                "12",
-                "--bo3-only",
-                "--direct-apply",
-                "--confirm-season",
-                "12",
-                "--parser-version",
-                "test-parser",
                 "--api-path-root",
                 "/round-repair-work",
             ])
@@ -3336,67 +2326,6 @@ mod tests {
             .unwrap();
         let args = BackfillArgs::from_arg_matches(&matches).unwrap();
         assert!(!args.bo3_only);
-    }
-
-    #[test]
-    fn cached_source_inventory_requires_the_ledger_digest_and_consistent_checksums() {
-        let root = test_path("cached-source-inventory");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("source.jsonl");
-        let mut complete = ledger_event("match_complete");
-        complete.evidence = Some(json!({ "archiveChecksum": "approved" }));
-        let mut failed = LedgerEvent {
-            match_id: 456,
-            status: "archive_cached".to_owned(),
-            ..ledger_event("archive_cached")
-        };
-        failed.evidence = Some(json!({ "archiveChecksum": "failed-but-retained" }));
-        let content = format!(
-            "{}\n{}\n",
-            serde_json::to_string(&complete).unwrap(),
-            serde_json::to_string(&failed).unwrap()
-        );
-        fs::write(&path, &content).unwrap();
-        let digest = hex::encode(Sha256::digest(content.as_bytes()));
-        let mut args = backfill_args(&root);
-        args.cached_source_ledger = Some(path);
-        args.cached_source_ledger_sha256 = Some(digest);
-
-        let inventory = CachedSourceInventory::load(&args).unwrap().unwrap();
-        assert_eq!(
-            inventory.archive_checksums.get(&123).map(String::as_str),
-            Some("approved")
-        );
-        assert_eq!(
-            inventory.archive_checksums.get(&456).map(String::as_str),
-            Some("failed-but-retained")
-        );
-
-        let mut conflicting = failed.clone();
-        conflicting.evidence = Some(json!({ "archiveChecksum": "different" }));
-        let conflicting_content = format!(
-            "{}\n{}\n",
-            serde_json::to_string(&failed).unwrap(),
-            serde_json::to_string(&conflicting).unwrap()
-        );
-        fs::write(
-            args.cached_source_ledger.as_ref().unwrap(),
-            &conflicting_content,
-        )
-        .unwrap();
-        args.cached_source_ledger_sha256 =
-            Some(hex::encode(Sha256::digest(conflicting_content.as_bytes())));
-        assert!(CachedSourceInventory::load(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("conflicting archive checksums"));
-
-        args.cached_source_ledger_sha256 = Some("0".repeat(64));
-        assert!(CachedSourceInventory::load(&args)
-            .unwrap_err()
-            .to_string()
-            .contains("SHA-256 mismatch"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3822,38 +2751,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_reuse_requires_an_exact_archive_checksum() {
-        let root = test_path("cached-archive");
-        let old_attempt = root.join("attempt-old");
-        let current_attempt = root.join("attempt-current");
-        fs::create_dir_all(&old_attempt).unwrap();
-        fs::create_dir_all(&current_attempt).unwrap();
-        let archive = old_attempt.join("archive.7z");
-        fs::write(&archive, b"approved archive").unwrap();
-        let checksum = sha256_file(&archive).unwrap();
-
-        assert_eq!(
-            checksum_matched_cached_archive(&root, &current_attempt, "7z", Some(&checksum))
-                .unwrap(),
-            Some(archive)
-        );
-        assert!(checksum_matched_cached_archive(
-            &root,
-            &current_attempt,
-            "7z",
-            Some(&"0".repeat(64)),
-        )
-        .unwrap()
-        .is_none());
-        assert!(
-            checksum_matched_cached_archive(&root, &current_attempt, "7z", None)
-                .unwrap()
-                .is_none()
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn attempt_workspace_is_deleted_on_drop_and_empty_parents_are_pruned() {
         let root = test_path("attempt-cleanup");
         let attempt = root.join("s18/123/attempt-1");
@@ -3894,41 +2791,6 @@ mod tests {
         }
         assert!(attempt.join("archive.7z").is_file());
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn clean_non_repairable_verdicts_are_explicit() {
-        for classification in ["ingest_incomplete", "fingerprint_mismatch", "ambiguous"] {
-            assert!(is_clean_non_repairable(Some(classification)));
-        }
-        assert!(!is_clean_non_repairable(Some("parse_failed")));
-        assert!(!is_clean_non_repairable(Some("no_matching_candidate")));
-        assert!(!is_clean_non_repairable(Some("ready")));
-        assert!(!is_clean_non_repairable(None));
-    }
-
-    #[test]
-    fn missing_match_apply_is_bound_to_reviewed_parser_evidence() {
-        let reviewed = json!({
-            "sourceChecksum": "source-a",
-            "parserOutputChecksum": "parser-a",
-            "parserVersion": "worker-v1",
-            "parsedSubtreeHash": "subtree-a",
-        });
-        assert!(verify_reviewed_import(&reviewed, &reviewed).is_ok());
-
-        let mut changed = reviewed.clone();
-        changed["parserVersion"] = json!("worker-v2");
-        assert!(verify_reviewed_import(&reviewed, &changed)
-            .unwrap_err()
-            .to_string()
-            .contains("parserVersion"));
-
-        let legacy = json!({ "sourceChecksum": "source-a" });
-        assert!(verify_reviewed_import(&legacy, &reviewed)
-            .unwrap_err()
-            .to_string()
-            .contains("omitted parserOutputChecksum"));
     }
 
     #[test]
@@ -4471,61 +3333,9 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn reviewed_bo3_forfeit_skip_keeps_its_archive_checksum_for_apply() {
-        let root = test_path("reviewed-forfeit-checksum");
-        fs::create_dir_all(&root).unwrap();
-        let core = bo3_map_one_forfeited();
-        let mut bo3 = ledger_event("skipped_forfeit");
-        bo3.evidence = Some(forfeit_skip_evidence(&core.map_guard, Some("inspected")));
-        // BO1-style skip: decided before any download, so no checksum.
-        let mut bo1 = LedgerEvent {
-            match_id: 456,
-            ..ledger_event("skipped_forfeit")
-        };
-        bo1.evidence = Some(forfeit_skip_evidence(&core.map_guard, None));
-        let path = root.join("reviewed.jsonl");
-        let content = format!(
-            "{}\n{}\n",
-            serde_json::to_string(&bo3).unwrap(),
-            serde_json::to_string(&bo1).unwrap()
-        );
-        fs::write(&path, &content).unwrap();
-        let mut args = backfill_args(&root);
-        args.apply = true;
-        args.reviewed_ledger = Some(path);
-        args.reviewed_ledger_sha256 = Some(hex::encode(Sha256::digest(content.as_bytes())));
-
-        let inventory = ReviewedInventory::load(&args).unwrap().unwrap();
-        assert_eq!(
-            inventory.archive_checksums.get(&123).map(String::as_str),
-            Some("inspected")
-        );
-        assert!(!inventory.archive_checksums.contains_key(&456));
-        verify_reviewed_terminal(Some(&inventory), 123, "skipped_forfeit").unwrap();
-        verify_reviewed_terminal(Some(&inventory), 456, "skipped_forfeit").unwrap();
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    fn reviewed_inventory_with(root: &Path, events: &[LedgerEvent]) -> BackfillArgs {
-        let path = root.join("reviewed.jsonl");
-        let content: String = events
-            .iter()
-            .map(|event| serde_json::to_string(event).unwrap() + "\n")
-            .collect();
-        fs::write(&path, &content).unwrap();
-        let mut args = backfill_args(root);
-        args.apply = true;
-        args.confirm_season = Some(args.season);
-        args.reviewed_ledger = Some(path);
-        args.reviewed_ledger_sha256 = Some(hex::encode(Sha256::digest(content.as_bytes())));
-        args
-    }
-
     async fn run_process_match(
         args: &BackfillArgs,
         core: &CoreMatch,
-        reviewed: Option<&ReviewedInventory>,
         existing_stats_ids: &[stats_ids::StatsMatch],
     ) -> (Result<()>, Vec<LedgerEvent>) {
         let path = args.workspace.join("out.jsonl");
@@ -4538,8 +3348,6 @@ mod tests {
             &mut ledger,
             core,
             &HashSet::from([core.match_id]),
-            reviewed,
-            None,
             existing_stats_ids,
         )
         .await;
@@ -4575,7 +3383,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let mut args = backfill_args(&root);
         args.full_reparse = true;
-        let (result, events) = run_process_match(&args, core, None, &stats_ids(existing)).await;
+        let (result, events) = run_process_match(&args, core, &stats_ids(existing)).await;
         result.unwrap();
         fs::remove_dir_all(root).unwrap();
         events[0].status.clone()
@@ -4642,7 +3450,7 @@ mod tests {
         let mut args = backfill_args(&root);
         args.full_reparse = true;
         let existing = stats_ids(&["456_0", "456_1"]);
-        let (result, events) = run_process_match(&args, &core, None, &existing).await;
+        let (result, events) = run_process_match(&args, &core, &existing).await;
         result.unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].status, "legacy_rekey_required");
@@ -4656,50 +3464,5 @@ mod tests {
             "artifact_missing"
         );
         assert_eq!(rekey_status(&core, &[]).await, "artifact_missing");
-    }
-
-    #[tokio::test]
-    async fn reviewed_forfeit_skip_with_an_archive_checksum_needs_that_archive_on_apply() {
-        let root = test_path("reviewed-forfeit-no-archive");
-        fs::create_dir_all(&root).unwrap();
-        let mut core = bo3_map_one_forfeited();
-        core.match_id = 123;
-        let mut rows = [
-            named_map(123, 1, 0, 13, "de_anubis"),
-            named_map(123, 2, 0, 13, "de_nuke"),
-        ];
-        for row in &mut rows {
-            row.is_forfeit = true;
-        }
-        core.map_guard = MapGuard::from_rows(&rows);
-        core.played_map_numbers = vec![1, 2];
-        core.scored_map_numbers = vec![1, 2];
-        assert!(core.map_guard.whole_match_skipped());
-
-        let mut with_checksum = ledger_event("skipped_forfeit");
-        with_checksum.evidence = Some(forfeit_skip_evidence(&core.map_guard, Some("inspected")));
-        let args = reviewed_inventory_with(&root, &[with_checksum]);
-        let inventory = ReviewedInventory::load(&args).unwrap().unwrap();
-        for demo_url in [None, Some("https://example.invalid/removed.7z".to_owned())] {
-            core.demo_url = demo_url;
-            let (result, events) = run_process_match(&args, &core, Some(&inventory), &[]).await;
-            let error = result.unwrap_err();
-            assert!(
-                format!("{error:#}").contains("differs from reviewed inventory"),
-                "{error:#}"
-            );
-            assert!(events.is_empty(), "{events:?}");
-        }
-
-        // Control: a reviewed skip that never inspected an archive still applies.
-        let mut without_checksum = ledger_event("skipped_forfeit");
-        without_checksum.evidence = Some(forfeit_skip_evidence(&core.map_guard, None));
-        let args = reviewed_inventory_with(&root, &[without_checksum]);
-        let inventory = ReviewedInventory::load(&args).unwrap().unwrap();
-        core.demo_url = None;
-        let (result, events) = run_process_match(&args, &core, Some(&inventory), &[]).await;
-        result.unwrap();
-        assert_eq!(events[0].status, "skipped_forfeit");
-        fs::remove_dir_all(root).unwrap();
     }
 }
