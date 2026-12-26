@@ -56,7 +56,7 @@ struct Args {
 
 #[derive(Subcommand, Debug, Clone)]
 enum Command {
-    /// Inventory or repair historical round-player stats for one Core season.
+    /// Reparse one Core season's demos.
     Backfill(backfill::BackfillArgs),
 }
 
