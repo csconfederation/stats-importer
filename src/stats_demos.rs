@@ -94,7 +94,7 @@ pub fn artifacts(entries: &[StatsDemo], guard: &MapGuard) -> Result<Vec<MapArtif
 }
 
 /// A file name or path's basename, lowercased, without query/fragment or
-/// `.7z`/`.zip`/`.dem` suffixes.
+/// `.7z`/`.zip`/`.tar.zst`/`.dem` suffixes.
 pub fn normalized_demo_basename(value: &str) -> String {
     let value = value.rsplit('/').next().unwrap_or(value);
     let mut normalized = value
@@ -103,7 +103,7 @@ pub fn normalized_demo_basename(value: &str) -> String {
         .unwrap_or(value)
         .to_ascii_lowercase();
     loop {
-        let Some(stripped) = [".7z", ".zip", ".dem"]
+        let Some(stripped) = [".7z", ".zip", ".tar.zst", ".dem"]
             .iter()
             .find_map(|suffix| normalized.strip_suffix(suffix))
         else {

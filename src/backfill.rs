@@ -567,12 +567,17 @@ fn validate_archive_url_labeled(raw: &str, label: &str) -> Result<Url> {
     {
         bail!("{label} is not an allowlisted CSC archive URL");
     }
-    if !(url.path().to_ascii_lowercase().ends_with(".7z")
-        || url.path().to_ascii_lowercase().ends_with(".zip"))
-    {
-        bail!("{label} is not a .7z/.zip archive");
+    if archive_extension(&url).is_none() {
+        bail!("{label} is not a .7z/.zip/.tar.zst archive");
     }
     Ok(url)
+}
+
+fn archive_extension(url: &Url) -> Option<&'static str> {
+    let path = url.path().to_ascii_lowercase();
+    ["7z", "zip", "tar.zst"]
+        .into_iter()
+        .find(|extension| path.ends_with(&format!(".{extension}")))
 }
 
 /// CDN host that CSC-Core's `apps/matches/demo_artifacts.py::build_demo_url()`
@@ -764,6 +769,29 @@ async fn download_archive(
     Ok(hex::encode(hash.finalize()))
 }
 
+/// `7z` reads a `.tar` but not every version reads `.tar.zst`, so strip the zstd layer first.
+/// Other archives are returned as they are.
+fn unwrap_zstd(archive: PathBuf, max_expanded_bytes: u64) -> Result<PathBuf> {
+    if archive
+        .extension()
+        .is_none_or(|extension| extension != "zst")
+    {
+        return Ok(archive);
+    }
+    let tar = archive.with_extension("");
+    let decoder = zstd::Decoder::new(fs::File::open(&archive)?)?;
+    let written = std::io::copy(
+        &mut decoder.take(max_expanded_bytes.saturating_add(1)),
+        &mut fs::File::create(&tar)?,
+    )
+    .context("zstd decompression failed")?;
+    if written > max_expanded_bytes {
+        bail!("expanded archive size exceeds configured limit");
+    }
+    fs::remove_file(&archive)?;
+    Ok(tar)
+}
+
 fn safe_member_path(member: &str) -> bool {
     let path = Path::new(member);
     !path.is_absolute()
@@ -813,10 +841,11 @@ fn inspect_archive(archive: &Path, max_members: usize, max_expanded_bytes: u64) 
                 bail!("expanded archive size exceeds configured limit");
             }
         }
-        if line.starts_with("Symbolic Link = ")
-            || line.starts_with("Hard Link = ")
-            || line.starts_with("Attributes = L")
-        {
+        // Tar listings print both link fields for every member, empty unless it is a link.
+        let link = line
+            .strip_prefix("Symbolic Link = ")
+            .or_else(|| line.strip_prefix("Hard Link = "));
+        if link.is_some_and(|target| !target.is_empty()) || line.starts_with("Attributes = L") {
             bail!("archive contains a symbolic link");
         }
     }
@@ -1405,11 +1434,7 @@ async fn process_full_reparse_s3_keys(
         let stats_match_id = format!("{}_{}", core_match.match_id, map_index);
         let url = s3_key_to_url(key)
             .with_context(|| format!("map {map_index} ({map_name}, s3_keys entry {key})"))?;
-        let extension = if url.path().to_ascii_lowercase().ends_with(".zip") {
-            "zip"
-        } else {
-            "7z"
-        };
+        let extension = archive_extension(&url).context("unsupported archive type")?;
         let map_workspace = match_workspace.join(format!("map-{map_index}"));
         fs::create_dir(&map_workspace)?;
         let archive_path = map_workspace.join(format!("archive.{extension}"));
@@ -1442,6 +1467,10 @@ async fn process_full_reparse_s3_keys(
                 "coreMapName": map_name,
             })),
         ))?;
+        let archive_path = unwrap_zstd(
+            archive_path,
+            args.max_extracted_gib.saturating_mul(1024 * 1024 * 1024),
+        )?;
         inspect_archive(
             &archive_path,
             args.max_archive_members,
@@ -1703,11 +1732,7 @@ async fn process_match(
     fs::create_dir(&match_workspace)?;
     let mut attempt_workspace =
         AttemptWorkspace::new(&args.workspace, match_workspace.clone(), args.keep_all);
-    let extension = if url.path().to_ascii_lowercase().ends_with(".zip") {
-        "zip"
-    } else {
-        "7z"
-    };
+    let extension = archive_extension(&url).context("unsupported archive type")?;
     let archive_path = match_workspace.join(format!("archive.{extension}"));
     ledger.append(event(
         args,
@@ -1735,6 +1760,10 @@ async fn process_match(
             "objectKey": url.path(),
         })),
     ))?;
+    let archive_path = unwrap_zstd(
+        archive_path,
+        args.max_extracted_gib.saturating_mul(1024 * 1024 * 1024),
+    )?;
     inspect_archive(
         &archive_path,
         args.max_archive_members,
@@ -2361,6 +2390,49 @@ mod tests {
             "https://user@f005.backblazeb2.com/file/csc-demo-archive/match.7z"
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_tar_zst_archive_is_unwrapped_checked_and_extracted() {
+        let url = s3_key_to_url("s22/M01/s22-mid9001-0_de_nuke.dem.tar.zst").unwrap();
+        assert_eq!(archive_extension(&url), Some("tar.zst"));
+
+        let root = env::temp_dir().join(format!("tar-zst-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("map.dem"), b"demo bytes").unwrap();
+        let tar = std::process::Command::new("tar")
+            .args(["-C", root.to_str().unwrap(), "-cf", "-", "map.dem"])
+            .output()
+            .unwrap();
+        let archive = root.join("archive.tar.zst");
+        let compressed = zstd::encode_all(tar.stdout.as_slice(), 5).unwrap();
+        fs::write(&archive, &compressed).unwrap();
+        assert!(unwrap_zstd(archive.clone(), 100).is_err());
+
+        let unwrapped = unwrap_zstd(archive, 1 << 20).unwrap();
+        inspect_archive(&unwrapped, 10, 1 << 20).unwrap();
+        extract_archive(&unwrapped, &root.join("extracted")).unwrap();
+        assert_eq!(
+            fs::read(root.join("extracted/map.dem")).unwrap(),
+            b"demo bytes"
+        );
+
+        std::os::unix::fs::symlink("map.dem", root.join("link.dem")).unwrap();
+        let linked = root.join("linked.tar");
+        assert!(std::process::Command::new("tar")
+            .args(["-C", root.to_str().unwrap(), "-cf"])
+            .arg(&linked)
+            .arg("link.dem")
+            .status()
+            .unwrap()
+            .success());
+        let error = inspect_archive(&linked, 10, 1 << 20).unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+
+        let cut = root.join("cut.tar.zst");
+        fs::write(&cut, &compressed[..compressed.len() / 2]).unwrap();
+        assert!(unwrap_zstd(cut, 1 << 20).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
