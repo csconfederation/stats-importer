@@ -34,7 +34,7 @@ Demos that were skipped/errored will be placed in `_skipped`, to reprocess just 
 The `backfill` command works through one Core season at a time: it skips explicit
 forfeits and legacy 1-0/0-1 forfeits, downloads each match's public Backblaze
 archive (or its exact legacy CSC DigitalOcean/CSC CDN location), validates it
-with `7z`, recursively discovers demos (including old `demo/` and `demos/`
+with `7z` (after unpacking the zstd layer of a `.tar.zst`), recursively discovers demos (including old `demo/` and `demos/`
 layouts), and posts each one to `/api/add-match` with `createOnly: false`.
 CSC-Stats parses the demo, then deletes and recreates the match in one
 transaction, so a parser failure never destroys data and reruns are safe.
